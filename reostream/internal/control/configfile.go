@@ -100,6 +100,13 @@ var renameConfig = os.Rename
 // disk just because it is well formed, or a restart is left unable to boot
 // from the very file it wrote.
 func saveConfig(path, text string, checkFleet func([]config.Camera) error) error {
+	// A browser submits a textarea with CRLF line endings, and the Config
+	// file page used to write them as they came. The loader reads that
+	// file fine, but the Camera list's block scan then could not, and a
+	// save there appended a second block for the camera (#34). The file is
+	// written with LF, whatever sent it.
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+
 	// The very first save has nothing to put a temp file next to: the data
 	// directory is a fresh volume and may not exist yet. MkdirAll first so
 	// that case works; it is a harmless no-op every other time, when the
@@ -283,7 +290,7 @@ func (s *Server) serveConfigPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		page.Error = err.Error()
 	}
-	s.render(w, "config.html", page)
+	s.render(w, r, "config.html", page)
 }
 
 // writeAndApply validates and writes text, applies the new camera list to
@@ -359,16 +366,33 @@ func (s *Server) writeAndApply(text string) (string, error) {
 }
 
 func (s *Server) saveConfigPage(w http.ResponseWriter, r *http.Request) {
-	text := r.FormValue("toml")
-	note, err := s.writeAndApply(text)
+	// A post with no config in it saves nothing. FormValue reads a form
+	// that did not parse, or one with no toml field, as "", and writing
+	// that removed every camera (2026-11-03). A body cut off by a size
+	// limit lands here too, as a parse error.
+	if err := r.ParseForm(); err != nil {
+		code := http.StatusBadRequest
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			code = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "config not saved: "+err.Error(), code)
+		return
+	}
+	text, ok := r.PostForm["toml"]
+	if !ok || strings.TrimSpace(text[0]) == "" {
+		http.Error(w, "config not saved: the form had no config in it", http.StatusBadRequest)
+		return
+	}
+	note, err := s.writeAndApply(text[0])
 	if err != nil {
-		s.render(w, "config.html", configPage{
+		s.render(w, r, "config.html", configPage{
 			Path:  s.opts.ConfigPath,
-			Title: "Config", Text: text, Error: err.Error(),
+			Title: "Config", Text: text[0], Error: err.Error(),
 		})
 		return
 	}
-	s.render(w, "config.html", configPage{
-		Path: s.opts.ConfigPath, Title: "Config", Text: text, Saved: true, ReloadNote: note,
+	s.render(w, r, "config.html", configPage{
+		Path: s.opts.ConfigPath, Title: "Config", Text: text[0], Saved: true, ReloadNote: note,
 	})
 }

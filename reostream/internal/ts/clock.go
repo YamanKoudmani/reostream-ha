@@ -34,9 +34,108 @@ type Clock struct {
 	wraps   uint64 // how many times the camera clock has rolled over
 	lastPTS uint64 // previous return value, for the monotonic clamp below
 	offset  uint64 // where the current camera timeline joins the PTS timeline, see Resume
+	held    uint64 // frames given lastPTS because the camera's time went backwards
+
+	// Arrival time, for a camera whose own clock cannot be trusted (#33).
+	// See UseArrival.
+	now         func() time.Time // nil: camera time only, as before
+	adj         int64            // ticks added to the camera's timeline after following arrival
+	prevElapsed int64            // previous frame's elapsed camera microseconds
+	prevAt      time.Time        // previous frame's arrival
+	creep       int64            // microseconds arrival has gained on camera time, frame by frame
+	follow      bool             // PTS follows arrival time, not the camera's
+	winCam      int64            // camera microseconds in the current agreement window
+	winArr      int64            // arrival microseconds in the same window
+	followed    uint64           // times the clock has switched to following arrival
 }
 
 func NewClock() *Clock { return &Clock{} }
+
+// UseArrival gives the clock the wall clock, read once per frame as that
+// frame's arrival, so a camera whose own timestamps run off from real time
+// can be followed by arrival instead.
+//
+// The case that needs it is an RLC-823S2 at night (#33): it sends about 13
+// frames a second but stamps each one 40 ms after the last, as if it were
+// still sending 25. Its clock falls behind real time by about half a
+// second every second, and every 12 s or so it jumps forward 5 to 6 s to
+// catch up. Through camera time alone each jump is a 5 to 6 s hole in
+// both outputs, and in between the picture plays at nearly twice speed.
+//
+// The signature is a single frame on which the camera's time steps
+// forward by more than jumpAhead while its arrival came only a frame
+// later, after arrival time had been gaining on camera time steadily,
+// frame by frame (creep). A network stall is the opposite shape: arrival
+// leaps while camera time steps a frame, so it neither counts as creep
+// nor looks like a jump, and the timeline keeps the camera's own timing
+// through it, as before. A camera whose clock keeps real time never trips
+// this, and its PTS is exactly what camera time alone gives.
+//
+// Once tripped, PTS advances by arrival for as long as the camera's time
+// and arrival keep disagreeing, and goes back to the camera's own timing,
+// carrying on from where arrival left it, after agreeWindow in which the
+// two agreed to within agreeSlack: the same camera keeps proper time by
+// day. Audio needs nothing of its own here: AudioClock anchors to this
+// clock's LastPTS, so it follows whichever timing video is on.
+//
+// Without it (nil, the default) the clock is camera time only, which is
+// what a muxer replaying frames faster than real time needs.
+func (c *Clock) UseArrival(now func() time.Time) { c.now = now }
+
+const (
+	// jumpAhead is how far a camera's time must step ahead of arrival on
+	// one frame to count as a jump. A real frame interval is tens of
+	// milliseconds; the jumps seen on #33 were 5.2 to 6.2 s.
+	jumpAhead = int64(time.Second / time.Microsecond)
+	// creepStep bounds the frame-to-frame disagreement that counts toward
+	// creep. Anything bigger is a stall or a jump, not the steady slip of a
+	// mis-stamping camera, and starts the count over.
+	creepStep = int64(250 * time.Millisecond / time.Microsecond)
+	// agreeWindow and agreeSlack decide when following arrival can stop:
+	// 30 s of arrival in which camera time moved within half a second of it,
+	// which a camera running at half speed misses by 15 s.
+	agreeWindow = int64(30 * time.Second / time.Microsecond)
+	agreeSlack  = int64(500 * time.Millisecond / time.Microsecond)
+)
+
+// Followed reports how many times the clock switched from the camera's
+// own time to arrival time. The stream logs a rise.
+func (c *Clock) Followed() uint64 { return c.followed }
+
+// followArrival reports whether this frame's PTS comes from arrival, given
+// how far camera time and arrival moved since the previous frame.
+func (c *Clock) followArrival(camStep, arrStep int64) bool {
+	ahead := camStep - arrStep
+	if !c.follow {
+		if ahead > jumpAhead && 2*c.creep >= ahead {
+			c.follow = true
+			c.followed++
+			c.creep, c.winCam, c.winArr = 0, 0, 0
+			return true
+		}
+		if ahead > -creepStep && ahead < creepStep {
+			c.creep -= ahead
+		} else {
+			c.creep = 0
+		}
+		return false
+	}
+	if ahead > jumpAhead || ahead < -jumpAhead {
+		c.winCam, c.winArr = 0, 0
+		return true
+	}
+	c.winCam += camStep
+	c.winArr += arrStep
+	if c.winArr >= agreeWindow {
+		d := c.winCam - c.winArr
+		c.winCam, c.winArr = 0, 0
+		if d <= agreeSlack && d >= -agreeSlack {
+			c.follow = false
+			return false
+		}
+	}
+	return true
+}
 
 // wrapThreshold is how far backwards the camera clock may appear to move
 // before it is treated as a wrap rather than as frames arriving out of order.
@@ -47,12 +146,18 @@ const wrapThreshold = 1 << 31
 // PTS returns the 90 kHz presentation timestamp for a frame captured at the
 // given camera time.
 func (c *Clock) PTS(micros uint32) uint64 {
+	var at time.Time
+	if c.now != nil {
+		at = c.now()
+	}
 	if !c.started {
 		c.started = true
 		c.base = micros
 		c.last = micros
 		c.wraps = 0
 		c.lastPTS = c.offset
+		c.adj, c.prevElapsed, c.prevAt = 0, 0, at
+		c.creep, c.follow, c.winCam, c.winArr = 0, false, 0, 0
 		return c.offset
 	}
 	if micros < c.last && c.last-micros > wrapThreshold {
@@ -68,23 +173,47 @@ func (c *Clock) PTS(micros uint32) uint64 {
 	// garbage PTS; computed as signed, it comes out negative and is caught by
 	// the clamp below instead.
 	elapsed := int64(c.wraps<<32) + int64(micros) - int64(c.base)
-
-	pts := c.offset
+	var ticks int64
 	if elapsed > 0 {
 		// Microseconds to 90 kHz ticks: multiply by 9, divide by 100. Done in
 		// this order so the division does not throw away resolution.
-		pts += uint64(elapsed) * 9 / 100
+		ticks = elapsed * 9 / 100
+	}
+	camStep := elapsed - c.prevElapsed
+	c.prevElapsed = elapsed
+
+	if !at.IsZero() {
+		arrStep := int64(-1)
+		if !c.prevAt.IsZero() {
+			arrStep = int64(at.Sub(c.prevAt) / time.Microsecond)
+		}
+		c.prevAt = at
+		if arrStep >= 0 && c.followArrival(camStep, arrStep) {
+			// At least a tick, so frames that arrive together still
+			// count forward rather than reading as duplicates.
+			step := arrStep * 9 / 100
+			if step < 1 {
+				step = 1
+			}
+			pts := c.lastPTS + uint64(step)
+			// Camera time picks up from here when it is trusted again.
+			c.adj = int64(pts) - int64(c.offset) - ticks
+			c.lastPTS = pts
+			return pts
+		}
 	}
 
-	if pts < c.lastPTS {
+	pts := int64(c.offset) + ticks + c.adj
+	if pts < int64(c.lastPTS) {
 		// A repeated timestamp reads to a decoder as a duplicate frame, which
 		// is harmless. A timestamp that jumps backwards or forwards reads as
 		// a stall or a seek, which is what an unnoticed underflow or a stray
 		// out of order frame produces if this is emitted uncapped.
+		c.held++
 		return c.lastPTS
 	}
-	c.lastPTS = pts
-	return pts
+	c.lastPTS = uint64(pts)
+	return uint64(pts)
 }
 
 // Resume tells the clock the camera connection was re-established and the
@@ -96,9 +225,9 @@ func (c *Clock) PTS(micros uint32) uint64 {
 // the new counter passes the old one (up to 35 minutes), or a step large
 // enough to count as one, which throws the PTS forward by up to 71 minutes.
 // Both were reproduced against the RTSP output after the fleet's weekly
-// scheduled reboot. The MPEG-TS output never suffered because it builds a
-// new muxer, and so a new Clock, per connection; an RTSP session outlives
-// the camera connection and so its clock must be told.
+// scheduled reboot. Both outputs outlive the camera connection, the RTSP
+// session and the MPEG-TS muxer alike (see Muxer.Resume), so each tells
+// its clock.
 //
 // gap is how long the camera was away, measured by the caller on the wall
 // clock. The timeline continues from the last PTS plus that gap, so a reader
@@ -122,6 +251,12 @@ func (c *Clock) Resume(gap time.Duration) {
 // nonzero count on a short stream means the wrap detector fired on
 // something that was not a wrap.
 func (c *Clock) Wraps() uint64 { return c.wraps }
+
+// Held reports how many frames were given the previous timestamp because
+// the camera's time went backwards. A run of them shows in a player as a
+// frozen picture while the stream itself looks healthy (#25), so the
+// stream logs it.
+func (c *Clock) Held() uint64 { return c.held }
 
 // LastPTS is the most recent timestamp this clock emitted, which is the
 // stream's current position on the presentation timeline. AudioClock uses it
@@ -158,7 +293,12 @@ type AudioClock struct {
 	rate         int    // sample rate those samples are counted at
 	frameSamples uint64 // samples in the most recent frame
 	lastPTS      uint64
+	resync       bool // re-anchor on the next frame; see resume
 }
+
+// resume re-anchors audio to the video timeline at its next frame, after
+// a reconnect (Muxer.Resume), still never stepping backwards.
+func (a *AudioClock) resume() { a.resync = true }
 
 func NewAudioClock() *AudioClock { return &AudioClock{} }
 
@@ -182,6 +322,21 @@ const (
 // PTS returns the presentation timestamp for one AAC frame, given the video
 // stream's current position (Clock.LastPTS) and the frame's ADTS bytes.
 func (a *AudioClock) PTS(videoPTS uint64, adts []byte) uint64 {
+	return a.pts(videoPTS, adts, false)
+}
+
+// PTSAt is PTS for a frame whose own place on the video timeline is known:
+// at, in 90 kHz ticks. A presence stream knows it for the audio of a clip
+// it plays in (internal/presence). The samples are still counted, so the
+// step from frame to frame stays exact, but the count is held to the
+// stated place rather than to within a second of the picture: it starts
+// there, and is re-anchored there whenever it is off by more than half a
+// frame, after a reader joins mid stream for one.
+func (a *AudioClock) PTSAt(at uint64, adts []byte) uint64 {
+	return a.pts(at, adts, true)
+}
+
+func (a *AudioClock) pts(videoPTS uint64, adts []byte, stated bool) uint64 {
 	samples, rate, ok := adtsFrame(adts)
 	if !ok {
 		samples = defaultAudioFrameSamples
@@ -190,10 +345,11 @@ func (a *AudioClock) PTS(videoPTS uint64, adts []byte) uint64 {
 			rate = defaultAudioRate
 		}
 	}
-	if !a.started || rate != a.rate {
+	if !a.started || rate != a.rate || a.resync {
 		a.rate = rate
 		a.reanchor(videoPTS)
 		a.started = true
+		a.resync = false
 	}
 
 	// Computed from the accumulated sample count rather than by adding a
@@ -201,7 +357,11 @@ func (a *AudioClock) PTS(videoPTS uint64, adts []byte) uint64 {
 	// stays under one tick forever instead of accumulating. It matters for
 	// any rate that does not divide 90000 evenly, such as 44100.
 	pts := a.anchor + a.samples*90000/uint64(a.rate)
-	if diffTicks(pts, videoPTS) > audioResyncTicks {
+	limit := uint64(audioResyncTicks)
+	if stated {
+		limit = samples * 90000 / uint64(a.rate) / 2
+	}
+	if diffTicks(pts, videoPTS) > limit {
 		a.reanchor(videoPTS)
 		pts = a.anchor
 	}

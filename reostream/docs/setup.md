@@ -9,8 +9,10 @@ The README's Quickstart is enough for most installs. This page covers everything
 | `docker run` (README Quickstart) | Default. amd64 and arm64 images. |
 | `docker compose up` | Same image, using `docker-compose.yml` from this repo. |
 | Static binary | No Docker. linux/amd64 and linux/arm64 on every release. |
+| Mac | Native binary, darwin/arm64 and darwin/amd64 on every release, see below. |
 | systemd | Plain Linux host, with `contrib/reostream.service`. |
 | Unraid | Template in `contrib/unraid/`, see below. |
+| Home Assistant OS | Add-on in `contrib/homeassistant/`, see below. |
 | Build from source | Go 1.26, `go build ./cmd/reostream`. |
 
 ### Static binary
@@ -23,6 +25,40 @@ chmod +x reostream
 ```
 
 It prints the same claim token the container does. No runtime dependencies.
+
+### Mac
+
+Running reostream natively is the simplest way on a Mac. Docker Desktop works too, with
+one extra setting for battery cameras (see below).
+
+```
+curl -fsSL -o reostream \
+  https://github.com/VoltTech21/reostream/releases/latest/download/reostream-darwin-arm64
+chmod +x reostream
+./reostream -data ./reostream-data
+```
+
+Use `reostream-darwin-amd64` on an Intel Mac. Run it from Terminal: macOS keeps a
+background process that no app vouches for off the local network (Privacy & Security >
+Local Network), so started detached it finds nothing. A file downloaded with a browser
+instead of curl may need `xattr -d com.apple.quarantine reostream` before it runs.
+
+In Docker Desktop, a battery camera answers on a UDP port the container picks, and the
+virtual machine Docker runs in forwards nothing there, even with host networking on. Set
+`REOSTREAM_BATTERY_UDP_PORT` to a free port and publish that port, so the camera is told to
+answer on it:
+
+```
+docker run -d --name reostream --restart unless-stopped \
+  -p 8560:8560 -p 8561:8561 -p 8562:8562 \
+  -p 41000:41000/udp -e REOSTREAM_BATTERY_UDP_PORT=41000 \
+  -v reostream-data:/data ghcr.io/volttech21/reostream:latest
+```
+
+Use bridge networking (no `--network host`) and the same number on both sides of `-p`.
+The setup page's battery camera search does not reach your network from inside Docker
+Desktop, so add battery cameras by address. Wired cameras need none of this. Tested
+2026-11-02 with Docker Desktop 29.3 on macOS 26.4.
 
 ### systemd
 
@@ -76,6 +112,21 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-reostream.xml \
 
 Then Docker > Add Container, pick `reostream` from the template list, and Apply.
 The claim token is in the container's log (Docker tab, click the icon, Logs).
+
+### Home Assistant
+
+Home Assistant OS and Supervised installs run reostream as an add-on, and its page opens
+in Home Assistant's sidebar. In **Settings > Add-ons > Add-on Store**, open the menu at the
+top right, choose **Repositories**, and add
+`https://github.com/VoltTech21/reostream-homeassistant`. Then install **reostream** from the
+store and start it.
+
+There is no claim token to copy: the first visit through Home Assistant claims the
+install, because Home Assistant has already signed you in. The add-on uses host
+networking, so streams are on the Home Assistant host's address, ports 8560 and 8561, and
+the page is also on its port 8562, where it asks for a password; set one under
+Settings > Password to use it there. `contrib/homeassistant/reostream/DOCS.md` has the
+details.
 
 ## Claiming
 
@@ -131,7 +182,7 @@ streams = ["main", "sub"]
 rtsp = ["main", "sub"]
 ```
 
-- A camera's `address`, `username` or `password`, or the control `password`, starting with `$` is read from that environment variable. A variable that is not set stops startup with an error.
+- A camera's `address`, `username` or `password`, the control `password`, the `[rtsp]` `username` or `password`, or the `[events]` `mqtt_user` or `mqtt_password`, starting with `$` is read from that environment variable. A variable that is not set stops startup with an error.
 - Unknown keys are an error at startup, so a typo fails at boot instead of serving 404s.
 - Saving from the page validates first and reloads only the cameras that changed.
 
@@ -140,13 +191,31 @@ rtsp = ["main", "sub"]
 The 16 MP dual-lens cameras on Reolink's newer board (Duo 3 hardware IPC_NT17NA616MP, Elite
 Pro Floodlight PoE, and the same board sold under other names) send their full 7680x2160
 resolution turned 90 degrees, and tell the app to turn it back. reostream reads that at login
-and marks the stream to be shown turned (an H.265 display orientation note, not a re-encode),
-only while the picture really is taller than it is wide: their lower resolutions and the sub
-stream are untouched. ffmpeg honors the note, so Frigate's detection and snapshots see the
-picture upright.
+and, only while the picture really is taller than it is wide, turns it in its own player, its
+snapshots and its recordings page: their lower resolutions and the sub stream are untouched.
+What reostream serves (RTSP and the `.ts`) is left exactly as the camera sends it, so Frigate,
+go2rtc and VLC see the full resolution sideways, 2160x7680.
 
-`rotate` overrides it for one camera: `rotate = 90`, `180` or `270` (degrees anticlockwise)
-to turn any H.265 camera, or `rotate = 0` to leave a camera alone whatever it says.
+For Frigate, the simplest is to drop the camera's main stream one setting to 4096x1152, which
+these cameras send the right way up, or to keep the full resolution for recording and run
+detect on the sub or extern stream, which are upright.
+
+`rotate` turns a camera on purpose: `rotate = 90`, `180` or `270` (degrees anticlockwise). It
+turns the picture in reostream's player and also writes an H.265 display orientation note
+into the stream (not a re-encode), which ffmpeg, and so Frigate's detect, honors; browsers
+and Frigate's recordings ignore it. Frigate sizes detect from the stream, which is tall, and
+then squeezes the turned picture into it, so with `rotate` set also give detect a landscape
+size in Frigate's config:
+
+```yaml
+cameras:
+  duo3:
+    detect:
+      width: 1280
+      height: 360
+```
+
+`rotate = 0` leaves a camera alone whatever it says.
 
 ### Home Hub and NVR cameras
 
@@ -182,6 +251,28 @@ an RLN8-410 with a TrackMix PoE.
 A camera can be on an NVR and reostream at the same time. Each camera serves two main
 stream connections, so an NVR recording main plus reostream fits.
 
+#### Connections to the recorder
+
+A recorder limits connections, not streams: one user's RLN8-410 held about ten and reset
+the rest during login. reostream therefore runs a recorder's streams over a few shared
+connections, four streams to a connection by default, the way the Reolink app runs every
+channel it shows over one. Two streams that are the same channel and stream type are
+fetched once. reostream finds out that an address is a recorder from its login reply;
+a camera on its own still gets one connection per stream.
+
+`-recorder-streams-per-connection N` changes the four; `0` goes back to one connection
+per stream. Eight cameras with main and sub take four connections at the default.
+
+Other things that log in to the recorder, each with a connection of its own:
+
+- the camera's settings page, for each read or save, closed when it is done;
+- two-way audio, for as long as someone is talking;
+- the Setup page's probe, for a few seconds per stream it checks;
+- alerts, one held connection per camera on channel 0 (cameras on other channels of a
+  recorder are not watched for alerts yet).
+
+Leave room for those, and for the Reolink app, under the recorder's limit.
+
 #### NVR and Home Hub auto-add changes camera passwords
 
 With "Automatically add devices in LAN" on, a Reolink NVR or Home Hub adopts every camera
@@ -192,13 +283,15 @@ camera from the NVR does not put the old password back. reostream then gets
 
 To avoid it, give each camera a password before an NVR or hub goes on the same network, or
 turn that switch off. To recover a camera it has already taken, either add the camera
-through the NVR (its address and channel, as above, with the NVR's login), or add it back to
-the NVR and use the NVR's own camera settings to set a password you choose.
+through the NVR (its address and channel, as above, with the NVR's login), add it back to
+the NVR and use the NVR's own camera settings to set a password you choose, or factory reset
+the camera and set it up again with the NVR's switch off.
 
 ## Control page
 
-The control port (8562) is the only part with a password. The streaming port (8560) is
-open, which is what a recorder needs, so you can firewall the two separately.
+The control port (8562) always has a password. The streaming ports (8560 and 8561) are
+open unless you give them a login (see [A login for the streams](#a-login-for-the-streams)),
+so you can also firewall them separately.
 
 It shows each stream's state, plays it live, edits the config, tails the log, and has a
 page per camera with Live, Recordings and Settings tabs. Settings > Connect to NVR writes
@@ -210,6 +303,28 @@ camera is shown as "accepted", not "confirmed", unless it was read back. See
 
 `listen` without a password refuses to start unless `allow_no_password = true` is set.
 
+### What adding a camera changes on it
+
+When you add a camera by its address, reostream turns on the camera's RTSP, ONVIF and web
+page (HTTP) if they are off: a second lens (the TrackMix zoom) falls back to the camera's
+own RTSP, and some settings (auto tracking, the floodlight, auto return) only exist over
+its web API. It never turns anything off. If you would rather it left the camera alone,
+untick "Turn on RTSP, ONVIF and the web page on the camera" on the add form; you can turn
+them on later under the camera's Settings > Network.
+
+### Behind a reverse proxy
+
+To serve the page under a path rather than at the root of its own host, set
+`base_path = "/reostream"` under `[control]` (or start with `-base-path /reostream`).
+Links, redirects and cookies then carry that prefix. The proxy may forward requests with
+the prefix or strip it; both work.
+
+Behind Home Assistant's ingress the add-on starts reostream with `-ha-ingress`, which
+takes the prefix from the `X-Ingress-Path` header and treats the request as signed in.
+It does so only for a request whose connection comes from the Supervisor's ingress
+proxy, 172.30.32.2; the header from anywhere else is ignored. Nothing but the add-on
+should set that flag.
+
 ## RTSP
 
 On by default at port 8561 (not 8554, which go2rtc uses). A camera's `rtsp` list names
@@ -217,9 +332,56 @@ which of its streams are served; cameras added from the page serve all of them. 
 the `[rtsp]` section to turn it off.
 
 Serves `rtsp://host:8561/<cam>`, `<cam>_sub` and `<cam>_extern`, plus `<cam>_zoom` and
-`<cam>_zoom_sub` for a TrackMix's zoom lens (add `"zoom_sub"` to the camera's `streams`
-for the lighter one, 896x512, e.g. for Frigate's detect role). TCP interleaved is the default; UDP is offered, but a lost packet is
-a corrupt frame.
+`<cam>_zoom_sub` for a second lens (the TrackMix's zoom). TCP interleaved is the default; UDP is offered, but a lost packet is
+a corrupt frame. Read over TCP (`-rtsp_transport tcp` for ffmpeg; go2rtc and Frigate's
+presets already do): a 16 MP keyframe is hundreds of UDP packets, and a Duo 3 main stream
+read over UDP had 101 of 394 frames damaged even on loopback. Frames dropped further on,
+between go2rtc and Frigate, show only in go2rtc's `/api/streams`, as a `drops` count on a
+reader's `senders`.
+
+### The zoom lens
+
+A two-lens camera (TrackMix, Omvi 3i and other two-lens models) says so when reostream logs in,
+and its zoom lens is served as two more streams: `zoom`, at full size, and `zoom_sub`, small
+(896x512 on a TrackMix, e.g. for Frigate's detect role).
+
+- Adding the camera (Setup, or the network scan) lists both, ticked. Untick `zoom` if
+  another app needs the camera's main stream: the camera serves its main streams to two
+  viewers at most, and `main` and `zoom` are one each. `zoom_sub` costs no main slot.
+- A camera already added without them: its Live tab offers **Add zoom_sub** and **Add zoom
+  and zoom_sub**, and the Cameras page has a tick box for each. Either way they are added to
+  the camera's `streams` (and its `rtsp` list, when it has one) and reostream reloads.
+  Nothing is added until you ask.
+- By hand: add `"zoom"` and/or `"zoom_sub"` to the camera's `streams` and `rtsp` lists.
+
+A recorder asking for a stream that is not turned on gets a 404, and the log says which
+streams that camera does serve and how to turn the missing one on. A stream that is on but
+has had no video from the camera yet (both main slots in use elsewhere, say) is listed with
+"(no video yet)", and asking for it says so instead.
+
+### A login for the streams
+
+By default anyone who can reach ports 8560 and 8561 can watch. To ask for a login, add one
+to `[rtsp]`; it covers both, RTSP (Basic or Digest) and the HTTP streams (Basic):
+
+```toml
+[rtsp]
+listen = "0.0.0.0:8561"
+username = "frigate"
+password = "$REOSTREAM_STREAM_PASSWORD"
+```
+
+Restart after changing it. Set both or neither; `$NAME` is read from the environment like
+the other passwords. Recorders then need it in the URL:
+`rtsp://frigate:password@host:8561/driveway` or `http://frigate:password@host:8560/driveway.ts`.
+Settings > Connect to NVR and each camera's Copy URL list put it in for you, and the
+Frigate config updater writes it into the config you paste. A password of letters and
+digits saves escaping it in URLs.
+
+`/api/status` and `/metrics` stay open, so a health check or Prometheus scrape does not need
+it. The control page's live view is not affected: it plays through the page itself, behind
+the control password. If you set `-stream-base` to point live view at port 8560 instead,
+the browser will ask for the login there.
 
 ### Holding the last picture
 
@@ -251,6 +413,19 @@ reostream checks the camera's own hardware report before offering it. A camera w
 a speaker never gets a back channel, because one that is sent a talk session anyway
 breaks talk until it reboots. Speech is sent to the camera over its own connection,
 opened when audio starts and closed a few seconds after it stops.
+
+Talk gain turns speech up or down before it reaches the speaker, for the page's hold to
+talk and the back channel alike: -12 to +12 dB in steps of 3, set on the camera's Settings >
+Audio page or as `talk_gain_db` in its block. A limiter holds peaks at -1 dBFS whatever it
+is set to. If talk sounds distorted, turn it down: a tester found full scale overdrove an
+E1 Zoom's speaker, and -12 dB was clear and plenty loud.
+
+```toml
+[[camera]]
+name = "porch"
+# ...
+talk_gain_db = -12
+```
 
 ## Frames feed
 
@@ -303,8 +478,28 @@ mqtt = "192.0.2.5:1883"           # reostream/<camera>/<motion|person|vehicle|an
 frigate = "http://192.0.2.5:5000" # each detection becomes a Frigate event on the camera of the same name
 ```
 
+For Frigate, use its API port 5000 over plain http, not the `https://...:8971` address
+you open in a browser: that one needs a login, and its certificate fails the check. Frigate's
+Docker setup has to publish 5000 (`-p 5000:5000`, or `5000:5000` under `ports:`).
+
 Wired cameras report their detections live. A battery camera reports motion through the
 clips it uploads; see Battery cameras below.
+
+### Home Assistant devices
+
+With `ha_discovery = true` under `[events]` (or **Add the cameras to Home Assistant** under
+Settings > Events), each camera appears in Home Assistant as a device by itself, through
+MQTT discovery, on the broker Home Assistant uses:
+
+- a wired camera: Motion, Person, Vehicle and Animal binary sensors, and Face, Other object
+  and Visitor (a doorbell press) from the first time the camera reports one;
+- a battery camera: Motion, and its Battery level as a diagnostic sensor;
+- a camera behind an NVR or Home Hub: Motion, only when it has a `motion_topic`.
+
+The configs are retained under `homeassistant/`, and every entity is available while
+reostream's MQTT connection is up (`<prefix>/status`, online or offline, with a last will).
+Removing a camera, or turning discovery off, removes its entities, as long as the broker
+is still set.
 
 ## Battery cameras
 
@@ -328,8 +523,8 @@ password = "$BACKYARD_PW"
 - Motion: live, with nothing to set up. When the camera wakes for motion, reostream wakes
   its stream within about a second, so the presence stream carries the motion live, and
   reports it (`reostream/<camera>/motion` on MQTT). See [Motion](#motion) below.
-- Listing `streams` on a battery camera streams it all the time. Only do that on one with
-  constant power.
+- Its streams stay on demand whatever `streams` lists. Only `always_on` (below) keeps it
+  awake, and only on one with constant power.
 
 ### Battery cameras in Frigate
 
@@ -360,18 +555,23 @@ cameras:
 
 #### Motion
 
-Live motion works with nothing to set up. reostream asks the camera once a second whether it
-is asleep; the camera's low-power chip answers without waking it. When the camera's motion
-sensor wakes it to record, reostream sees it within about a second and:
+Live motion works with nothing to set up. reostream searches the camera once a second, which
+the camera answers without waking. Asleep, it answers slowly, at its Wi-Fi's power-save pace
+(about 20 to 500 ms). When its motion sensor wakes it to record, it answers within a few ms
+for as long as it records, and reostream takes three such answers in a row as motion, 5 to
+7 seconds after the motion starts. It then:
 
 - wakes the stream for 30 seconds, so the presence stream, and Frigate recording it, carries
   the motion live instead of the last picture
 - reports it like a wired camera's alerts: `<prefix>/<camera>/motion` on MQTT, and a Frigate
   event with `frigate_motion = true` (both need an `[events]` section)
 
-The camera only needs motion recording on, as it is out of the box. Opening the camera in
-the Reolink app wakes it too, and that looks the same from the network, so it also counts as
-motion. reostream's own sessions (a viewer, the camera page) never do.
+The camera only needs motion recording on, as it is out of the box. reostream has to be on
+the camera's local network: from further away (a VPN, another site) the answers are never
+that fast, motion is missed, and the log says so after 10 minutes. Opening the camera in the
+Reolink app, or another reostream showing it, is not motion: reostream logs that another
+client connected. Its own sessions (a viewer, the camera page) are not motion either. Motion
+that happens while any client is connected cannot be seen this way.
 
 To keep the clips themselves, turn on **Auto-save motion clips** on the camera's page. The
 camera then uploads each motion clip to reostream, which saves it on your disk and plays it
@@ -392,4 +592,11 @@ always_on = true
 ```
 
 Off by default. On a battery, even with solar, it drains the camera in days.
+
+#### A battery camera that will not add
+
+A battery camera bound to a Reolink cloud account can refuse to add, even with the right
+UID and a password just set in the app. Factory reset it, set it up again in the app as a
+local camera, not under a cloud account, give it a password, and add it to reostream
+again.
 

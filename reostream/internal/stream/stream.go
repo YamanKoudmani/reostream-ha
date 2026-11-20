@@ -58,6 +58,16 @@ const pingInterval = 10 * time.Second
 // risking a reconnect storm on a healthy fleet.
 const DefaultMediaTimeout = 30 * time.Second
 
+// streamingIdleTimeout is the idle timeout of a connection once it carries
+// video (baichuan.Conn.SetIdleTimeout). A streaming camera sends a frame
+// every 40 to 100 ms, and a few seconds more covers a slow frame rate at
+// night and a 16 MP keyframe arriving on a busy link (the timeout restarts
+// with every read, not every frame). baichuan.DefaultIdleTimeout, 15 s,
+// stays for a connection that has not started video yet and for control
+// connections; waiting it out after a 5 s link blip cost about 17 s of
+// footage (a link-drop test, 10-30).
+var streamingIdleTimeout = 4 * time.Second
+
 // Config names one camera stream to run.
 // FrameSink receives every frame a stream decodes, before it is muxed.
 //
@@ -79,8 +89,8 @@ type FrameSink interface {
 // camera reconnects, and after a camera reboot the camera's microsecond
 // counter has started over. A clock that is not told treats that as either
 // a stall or a wrap, and a reader sees timestamps that freeze for up to 35
-// minutes or jump forward by up to 71. The HTTP output has no such need
-// because it builds a new muxer per connection.
+// minutes or jump forward by up to 71. The HTTP output keeps its muxer, and
+// so its clock, across connections too, and resumes it itself (tsOutput).
 type ConnectionSink interface {
 	FrameSink
 	Connected()
@@ -168,8 +178,16 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 	defer h.MarkDisconnected()
 
 	zoom := isZoom(cfg.Stream)
-	if path, ok := nativePaths[cfg.Stream]; ok && (!zoom || zoomOverRTSP(cfg.Name)) {
-		return runNative(ctx, cfg, h, path)
+	if path, ok := nativePaths[cfg.Stream]; ok && (!zoom || zoomOverRTSP(cfg.Name, cfg.Stream)) {
+		err := runNative(ctx, cfg, h, path)
+		if zoom && err != nil && ctx.Err() == nil {
+			// The camera's RTSP did not work either (often it is just
+			// off): try Baichuan again next time rather than staying on
+			// a path that cannot recover.
+			dropZoomOverRTSP(cfg.Name, cfg.Stream)
+			return fmt.Errorf("%w: %w", ErrZoomUnavailable, err)
+		}
+		return err
 	}
 
 	kind, ok := streamKind(cfg.Stream)
@@ -180,20 +198,56 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 		return fmt.Errorf("stream: %s: unknown stream %q", cfg.Name, cfg.Stream)
 	}
 
-	conn, err := baichuan.Dial(ctx, cfg.Address, baichuan.Options{
+	opts := baichuan.Options{
 		Username:    cfg.Username,
 		Password:    cfg.Password,
 		Channel:     cfg.Channel,
 		UID:         cfg.UID,
 		IdleTimeout: cfg.IdleTimeout,
-	})
+	}
+	// Behind an NVR or Home Hub the stream is a reader on a connection
+	// other streams share (see baichuan.Shared); a camera on its own still
+	// gets a connection of its own, conn, and src is that connection.
+	var conn *baichuan.Conn
+	var sub *baichuan.Sub
+	var src source
+	if p := currentPool(); p != nil {
+		channel, want := cfg.Channel, kind
+		if zoom {
+			// A recorder offers no lens of its own to unlock: the zoom
+			// is asked for as the channel it has always been asked for,
+			// without channel 0's sub stream, which on a recorder is
+			// another camera's picture.
+			channel = zoomChannel
+			if cfg.Stream == "zoom_sub" {
+				want = baichuan.StreamSub
+			}
+		}
+		sub, conn, err = p.Open(ctx, cfg.Address, opts, channel, want)
+	} else {
+		conn, err = baichuan.Dial(ctx, cfg.Address, opts)
+	}
 	if err != nil {
 		return fmt.Errorf("stream: %s: dial: %w", cfg.Name, err)
 	}
-	// Close unconditionally on every return path. Close sends the
-	// stream-stop message that releases the camera's session; skipping it
-	// leaves the camera refusing new connections on this stream for minutes.
-	defer conn.Close()
+	// Only the oldest firmware keeps a cipher other than AES after login,
+	// so say so: it is the first thing to know if such a camera misbehaves.
+	if conn != nil && conn.Cipher() != baichuan.CipherAES {
+		log.Printf("stream: %s: camera negotiated the %v cipher, not AES", cfg.Name, conn.Cipher())
+	}
+	if sub != nil {
+		src = sub
+		// Close leaves the connection to the streams still on it, and
+		// stops this one's preview if nobody else is reading it.
+		defer sub.Close()
+	} else {
+		src = conn
+		// Close unconditionally on every return path. Close sends the
+		// stream-stop message that releases the camera's session; skipping
+		// it leaves the camera refusing new connections on this stream for
+		// minutes.
+		defer conn.Close()
+	}
 
 	// net/http recovers a handler panic on its own, but nothing does that
 	// for this goroutine. Registered after defer conn.Close() above, so it
@@ -213,7 +267,7 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 	// A camera that encodes its picture sideways says so at login; see
 	// rotate.go. Nothing is logged for the flag itself: an upright camera
 	// sends it too, so only a picture that is actually turned is logged.
-	rotate, rotateFromCamera, _ := rotationFor(cfg, conn.DeviceInfo())
+	rotate, rotateFromCamera, _ := rotationFor(cfg, src.DeviceInfo())
 	var infoW, infoH int
 	rotateLogged := false
 
@@ -222,20 +276,31 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 	// camera whose Support block cannot be read is left as it was rather
 	// than failing the stream, since video does not depend on it.
 	if ss, ok := cfg.Sink.(SpeakerSink); ok {
-		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		sup, err := baichuan.GetSupport(sctx, conn)
-		cancel()
+		var sup baichuan.Support
+		var err error
+		if sub != nil {
+			sup, err = sub.Support()
+		} else {
+			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			sup, err = baichuan.GetSupport(sctx, conn)
+			cancel()
+		}
 		if err == nil {
 			ss.SetSpeaker(sup.CanTalk())
 		}
 	}
 
-	if zoom {
+	switch {
+	case sub != nil:
+		// Subscribing already asked for the stream.
+	case zoom:
 		if err := startZoom(conn, cfg.Stream); err != nil {
 			return fmt.Errorf("stream: %s: start video: %w", cfg.Name, err)
 		}
-	} else if err := conn.StartVideo(kind); err != nil {
-		return fmt.Errorf("stream: %s: start video: %w", cfg.Name, err)
+	default:
+		if err := conn.StartVideo(kind); err != nil {
+			return fmt.Errorf("stream: %s: start video: %w", cfg.Name, err)
+		}
 	}
 	gotVideo := false
 
@@ -257,7 +322,16 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 	if cs, ok := cfg.Sink.(ConnectionSink); ok {
 		cs.Connected()
 	}
+	out := tsOutputFor(h)
+	out.connected()
 	lastMedia := time.Now()
+
+	// Once video flows on a connection of its own, silence of
+	// streamingIdleTimeout is a dropped session. Not on a recorder's
+	// shared connection, where the other cameras keep it busy and the
+	// ticker below watches this one, and not on a battery camera, whose
+	// UDP session has its own pace (see Config.IdleTimeout).
+	streaming := sub == nil && cfg.UID == ""
 
 	d := baichuan.NewDepacketizer()
 	// waitKey drops P frames after a lost video packet until a keyframe
@@ -265,15 +339,39 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 	waitKey := false
 	var mux *ts.Muxer
 	var reportedDroppedAudio int
+	// Frames whose timestamp was held because the camera's time went
+	// backwards, logged at most once a minute.
+	var reportedHeld uint64
+	// Times the video clock switched to following arrival (#33), logged
+	// once per switch: a camera that does it at all does it all night.
+	var reportedFollowed uint64
+	var heldLogged time.Time
 	lastPing := time.Now()
+
+	// On a connection of its own, a camera that goes quiet is caught by
+	// the connection's idle timeout. A stream sharing a recorder's
+	// connection has no such backstop: the other cameras keep the
+	// connection busy while this one's messages stop altogether, so the
+	// check after each message below would never run again. A ticker
+	// checks it instead.
+	var watch <-chan time.Time
+	if sub != nil {
+		t := time.NewTicker(min(mediaTimeout/4, time.Second))
+		defer t.Stop()
+		watch = t.C
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case msg, open := <-conn.Messages():
+		case <-watch:
+			if time.Since(lastMedia) >= mediaTimeout {
+				return fmt.Errorf("stream: %s: no video frame in %s: the recorder is sending other channels but not this one", cfg.Name, mediaTimeout)
+			}
+		case msg, open := <-src.Messages():
 			if !open {
-				if cErr := conn.Err(); cErr != nil {
+				if cErr := src.Err(); cErr != nil {
 					return fmt.Errorf("stream: %s: camera closed the connection: %w", cfg.Name, cErr)
 				}
 				return fmt.Errorf("stream: %s: camera closed the connection", cfg.Name)
@@ -281,12 +379,14 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 			if privacyOn(msg) {
 				return fmt.Errorf("stream: %s: %w", cfg.Name, ErrPrivacy)
 			}
-			if zoom && msg.Header.MsgID == baichuan.MsgIDVideo && byte(msg.Header.EncOffset) != zoomChannel {
-				// The channel 0 sub stream that unlocks the zoom: wanted
-				// only for that, so its media goes nowhere.
-				continue
-			}
-			if len(msg.Payload) > 0 {
+			// The channel 0 sub stream that unlocks the zoom is wanted only
+			// for that, so its media goes nowhere. It still falls through
+			// to the ping and no-video checks below: it flows the whole
+			// time, so skipping them with it left a zoom that sent nothing
+			// at 0 fps for 12 minutes (cam-19, 2026-11-03) instead of
+			// trying RTSP after mediaTimeout.
+			unlock := zoom && sub == nil && msg.Header.MsgID == baichuan.MsgIDVideo && byte(msg.Header.EncOffset) != zoomChannel
+			if len(msg.Payload) > 0 && !unlock {
 				d.Write(msg.Payload, msg.StartsPacket)
 				if d.TakeGap() && !waitKey {
 					waitKey = true
@@ -319,6 +419,9 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 						// behind a watchdog that looks satisfied while
 						// still delivering an unusable stream.
 						lastMedia = time.Now()
+						if !gotVideo && streaming {
+							conn.SetIdleTimeout(streamingIdleTimeout)
+						}
 						gotVideo = true
 						if mux == nil {
 							// The video codec is not known until the first
@@ -340,16 +443,26 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 							// carried; anything else, ADPCM in particular,
 							// is dropped and counted (see DroppedAudio
 							// below), never relabeled.
-							nm, err := ts.NewMuxerWithAudio(f.Codec, "aac")
+							//
+							// The muxer is the hub's, carried over from the
+							// previous connection so its timeline continues
+							// (see tsOutput).
+							nm, changed, err := out.muxer(f.Codec, true, lastMedia)
 							if err != nil {
 								return fmt.Errorf("stream: %s: %w", cfg.Name, err)
 							}
 							mux = nm
+							reportedDroppedAudio = mux.DroppedAudio()
+							reportedHeld = mux.HeldFrames()
+							reportedFollowed = mux.FollowedArrival()
 							// Set the header before the first Publish. A client
 							// that subscribes between Publish and SetHeader gets
 							// no PAT/PMT and stalls until the next table repeat.
-							h.SetHeader(mux.Header())
+							if changed {
+								h.SetHeader(mux.Header())
+							}
 						}
+						out.lastVideo = lastMedia
 						// FrameWithKey returns a fresh slice per call, so it
 						// is safe to hand straight to PublishKey, which does
 						// not copy it. The keyframe flag is what lets a
@@ -359,13 +472,25 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 						// Only a stream that really is taller than wide
 						// is turned when the camera asked: its other
 						// resolutions and the sub stream come out upright.
-						// A rotate setting applies as written.
-						if rotate != 0 && f.Kind == baichuan.FrameIFrame && isHEVC(f.Codec) &&
-							(!rotateFromCamera || infoH > infoW) {
-							f.Data = withOrientation(f.Data, rotate)
-							if !rotateLogged {
-								log.Printf("stream: %s/%s: marking the picture to be shown turned %d degrees anticlockwise", cfg.Name, cfg.Stream, rotate)
+						// A rotate setting applies as written. See
+						// orientation for who turns it.
+						if f.Kind == baichuan.FrameIFrame {
+							tall := infoH > infoW
+							if w, h, ok := pictureSize(f.Codec, f.Data); ok {
+								tall = h > w
+							}
+							deg, mark := orientation(rotate, rotateFromCamera, tall)
+							h.SetRotate(deg)
+							if deg != 0 && !rotateLogged {
+								if mark && isHEVC(f.Codec) {
+									log.Printf("stream: %s/%s: marking the picture to be shown turned %d degrees anticlockwise", cfg.Name, cfg.Stream, deg)
+								} else if !mark {
+									log.Printf("stream: %s/%s: the camera sends this picture sideways; reostream's player shows it turned %d degrees anticlockwise, and recorders get it as the camera sends it (see rotate in docs/setup.md)", cfg.Name, cfg.Stream, deg)
+								}
 								rotateLogged = true
+							}
+							if mark && isHEVC(f.Codec) {
+								f.Data = withOrientation(f.Data, deg)
 							}
 						}
 						// Before muxing, so an RTSP output receives the
@@ -416,6 +541,14 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 							h.AddDroppedAudio(dropped - reportedDroppedAudio)
 							reportedDroppedAudio = dropped
 						}
+						if held := mux.HeldFrames(); held > reportedHeld && time.Since(heldLogged) >= time.Minute {
+							log.Printf("stream: %s: the camera's clock went backwards; %d frames kept the previous timestamp, which a player can show as a frozen picture", cfg.Name, held-reportedHeld)
+							reportedHeld, heldLogged = held, time.Now()
+						}
+						if followed := mux.FollowedArrival(); followed > reportedFollowed {
+							log.Printf("stream: %s: the camera's clock jumped ahead of real time; timestamps follow when frames arrive until it keeps time again", cfg.Name)
+							reportedFollowed = followed
+						}
 					}
 				}
 			}
@@ -428,7 +561,7 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 			now := time.Now()
 			if shouldPing(lastPing, now, pingInterval) {
 				lastPing = now
-				if err := conn.Ping(); err != nil {
+				if err := src.Ping(); err != nil {
 					return fmt.Errorf("stream: %s: ping: %w", cfg.Name, err)
 				}
 			}
@@ -441,14 +574,15 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 			// happens anyway. Checking only here, with no separate ticker,
 			// is safe because a connection that stops producing messages
 			// entirely is already bounded by baichuan's own idle-read
-			// timeout (DefaultIdleTimeout, 15s), well under mediaTimeout:
+			// timeout (DefaultIdleTimeout, 15s, or streamingIdleTimeout
+			// once video flows), well under mediaTimeout:
 			// this loop either sees another message within mediaTimeout, or
 			// sees conn.Messages() close first because the idle timeout got
 			// there sooner. See DefaultMediaTimeout for why the two do not
 			// need to race each other.
 			if now.Sub(lastMedia) >= mediaTimeout {
 				if zoom && !gotVideo {
-					useZoomOverRTSP(cfg.Name)
+					useZoomOverRTSP(cfg.Name, cfg.Stream)
 				}
 				return fmt.Errorf("stream: %s: no video frame in %s: camera is answering but not sending media (held session)", cfg.Name, mediaTimeout)
 			}
@@ -501,26 +635,43 @@ func startZoom(conn *baichuan.Conn, stream string) error {
 	return conn.StartVideoOn(zoomChannel, zoomChannel, baichuan.StreamMain)
 }
 
-// zoomRTSP records cameras whose zoom never sent video over Baichuan, so
-// later attempts use the camera's own RTSP instead (runNative) for the rest
-// of this process's life.
+// zoomRTSP records the zoom streams (camera name and stream) that never
+// sent video over Baichuan, so the next attempt uses the camera's own RTSP
+// instead (runNative). Each zoom stream has its own mark: zoom_sub failing
+// says nothing about zoom. A mark lasts until the RTSP attempt fails too
+// (dropZoomOverRTSP), so a camera with RTSP off goes back to Baichuan
+// instead of being stuck on a path it cannot serve.
 var (
 	zoomRTSPMu sync.Mutex
-	zoomRTSP   = map[string]bool{}
+	zoomRTSP   = map[[2]string]bool{}
 )
 
-func zoomOverRTSP(name string) bool {
+func zoomOverRTSP(name, stream string) bool {
 	zoomRTSPMu.Lock()
 	defer zoomRTSPMu.Unlock()
-	return zoomRTSP[name]
+	return zoomRTSP[[2]string{name, stream}]
 }
 
-func useZoomOverRTSP(name string) {
+func useZoomOverRTSP(name, stream string) {
 	zoomRTSPMu.Lock()
-	zoomRTSP[name] = true
+	zoomRTSP[[2]string{name, stream}] = true
 	zoomRTSPMu.Unlock()
-	log.Printf("stream: %s: the zoom lens sent no video over Baichuan; using the camera's RTSP from now on", name)
+	log.Printf("stream: %s: the %s stream sent no video over Baichuan; trying the camera's RTSP next", name, stream)
 }
+
+func dropZoomOverRTSP(name, stream string) {
+	zoomRTSPMu.Lock()
+	delete(zoomRTSP, [2]string{name, stream})
+	zoomRTSPMu.Unlock()
+	log.Printf("stream: %s: the camera's RTSP did not serve the %s stream either; trying Baichuan again next", name, stream)
+}
+
+// ErrZoomUnavailable is a zoom stream that sent no video over Baichuan and
+// that the camera's RTSP did not serve either. Usually the camera's main
+// stream slots (two, device-wide) are taken by other clients and its RTSP is
+// off, which retrying every few seconds will not change, so the supervisor
+// waits longer before the next attempt (see retryAfter).
+var ErrZoomUnavailable = errors.New("the camera sent no zoom video over Baichuan or RTSP")
 
 // ErrPrivacy is a stream that cannot run because the camera is in privacy
 // mode (E1 series): it turns down the preview with status 425, or reports

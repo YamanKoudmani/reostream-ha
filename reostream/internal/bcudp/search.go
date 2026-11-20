@@ -17,6 +17,13 @@ type Info struct {
 	UID     string
 	Asleep  bool // the reply carried a battery block, which only a sleeping camera sends
 	Battery int  // percent, or -1 when the reply carried none
+	// RTT is how long the answer took from the first time this search was
+	// sent. Asleep, a battery camera answers at its Wi-Fi's power-save
+	// pace, 20 to 500 ms; awake to record, within a few ms (2026-11-06
+	// capture), which is the only sign of motion a search carries. An
+	// answer to a resend is timed from the first send too, so it can only
+	// read slower than it was, never faster.
+	RTT time.Duration
 }
 
 // Search asks the camera at host for its UID and sleep state. It does not
@@ -59,13 +66,25 @@ func search(ctx context.Context, dst *net.UDPAddr, first bool) ([]Info, error) {
 	sock := pc.(*net.UDPConn)
 	defer sock.Close()
 
+	rport, err := replyPort()
+	if err != nil {
+		return nil, err
+	}
+	if rport != 0 {
+		return searchOnReplyPort(ctx, sock, rport, dst, first)
+	}
+
 	port := sock.LocalAddr().(*net.UDPAddr).Port
 	pkt := encodeDiscovery(newTID(), searchXML(port))
 	var found []Info
 	seen := map[string]bool{}
 	buf := make([]byte, 65536)
+	var sent time.Time
 	for {
 		_, _ = sock.WriteToUDP(pkt, dst)
+		if sent.IsZero() {
+			sent = time.Now()
+		}
 		next := time.Now().Add(resendEvery)
 		for time.Now().Before(next) {
 			if ctx.Err() != nil {
@@ -87,24 +106,99 @@ func search(ctx context.Context, dst *net.UDPAddr, first bool) ([]Info, error) {
 			if !dst.IP.Equal(net.IPv4bcast) && !from.IP.Equal(dst.IP) {
 				continue
 			}
-			_, body, err := decodeDiscovery(buf[:n])
-			if err != nil {
+			info, ok := searchInfo(buf[:n], from.IP)
+			if !ok || seen[from.IP.String()] {
 				continue
 			}
-			m, err := parseP2P(body)
-			if err != nil || m.SearchR == nil || seen[from.IP.String()] {
-				continue
-			}
+			info.RTT = time.Since(sent)
 			seen[from.IP.String()] = true
-			info := Info{Addr: from.IP, UID: m.SearchR.UID, Battery: -1}
-			if m.SearchR.Bat != nil {
-				info.Asleep = true
-				info.Battery = m.SearchR.Bat.Pct
-			}
 			found = append(found, info)
 			if first {
 				return found, nil
 			}
 		}
 	}
+}
+
+// searchOnReplyPort is search with the camera told to answer on the reply port.
+// A reply that came through a port forward is not from the camera's own
+// address, so it is known by the tid it echoes, and a camera asked by
+// address is reported at that address.
+func searchOnReplyPort(ctx context.Context, sock *net.UDPConn, rport int, dst *net.UDPAddr, first bool) ([]Info, error) {
+	r, err := acquireReply(rport)
+	if err != nil {
+		return nil, err
+	}
+	defer r.release()
+	type reply struct {
+		b    []byte
+		from net.IP
+		at   time.Time
+	}
+	got := make(chan reply, 16)
+	tid := newTID()
+	r.onTID(tid, func(b []byte, from *net.UDPAddr) {
+		select {
+		case got <- reply{append([]byte(nil), b...), from.IP, time.Now()}:
+		default:
+		}
+	})
+	defer r.dropTID(tid)
+
+	pkt := encodeDiscovery(tid, searchXML(rport))
+	var found []Info
+	seen := map[string]bool{}
+	t := time.NewTimer(0)
+	defer t.Stop()
+	var sent time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return found, nil
+		case <-t.C:
+			// Stamped before the write: the reply port takes the answer in
+			// on its own goroutine, and on a fast path it can arrive before
+			// WriteToUDP returns, which timed after would make negative.
+			if sent.IsZero() {
+				sent = time.Now()
+			}
+			_, _ = sock.WriteToUDP(pkt, dst)
+			t.Reset(resendEvery)
+		case g := <-got:
+			addr := g.from
+			if !dst.IP.Equal(net.IPv4bcast) {
+				addr = dst.IP
+			}
+			info, ok := searchInfo(g.b, addr)
+			if !ok || seen[addr.String()] {
+				continue
+			}
+			// Timed when the reply port took it in, not when this loop
+			// got to it.
+			info.RTT = g.at.Sub(sent)
+			seen[addr.String()] = true
+			found = append(found, info)
+			if first {
+				return found, nil
+			}
+		}
+	}
+}
+
+// searchInfo reads a D2C_S_R from the camera at addr.
+func searchInfo(b []byte, addr net.IP) (Info, bool) {
+	_, body, err := decodeDiscovery(b)
+	if err != nil {
+		return Info{}, false
+	}
+	m, err := parseP2P(body)
+	if err != nil || m.SearchR == nil {
+		return Info{}, false
+	}
+	info := Info{Addr: addr, UID: m.SearchR.UID, Battery: -1}
+	if m.SearchR.Bat != nil {
+		info.Asleep = true
+		info.Battery = m.SearchR.Bat.Pct
+	}
+	return info, true
 }

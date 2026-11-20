@@ -3,6 +3,9 @@
 // settings section. Every player is reostreamPlayer (snapshot.js).
 (function () {
   'use strict';
+  // The prefix the page is served under: "" at the root, or a proxy's or
+  // Home Assistant ingress's path. layout.html puts it in a meta tag.
+  var pageBase = (document.querySelector('meta[name="reostream-base"]') || {}).content || '';
 
   function copy(text, done) {
     if (navigator.clipboard && window.isSecureContext) {
@@ -28,7 +31,7 @@
     });
   });
 
-  // Pan and tilt: hold an arrow to move, let go to stop. A stop is sent on
+  // Pan and tilt: hold an arrow (or a zoom button) to move, let go to stop. A stop is sent on
   // every way a hold can end, because a move runs until the camera hears one.
   var ptz = document.querySelector('.ptz-card');
   if (ptz) {
@@ -36,7 +39,7 @@
     var moving = null;
     // One at a time, in order: each command is its own request, and a stop
     // that overtook its move would leave the camera moving.
-    var base = '/cameras/' + encodeURIComponent(ptz.dataset.camera) + '/ptz';
+    var base = pageBase + '/cameras/' + encodeURIComponent(ptz.dataset.camera) + '/ptz';
     var speed = document.getElementById('ptz-speed');
     var speedOut = ptz.querySelector('.ptz-speed output');
     try {
@@ -49,13 +52,21 @@
       try { localStorage.setItem('reostream.ptzSpeed', speed.value); } catch (e) {}
     });
     var queue = Promise.resolve();
+    // enqueue runs step after everything queued before it, whether that
+    // worked or not. Chained with a bare then, one refused command left
+    // queue rejected for good, and every later move, stop and preset on
+    // the page was silently skipped until a reload (found 11-03 against
+    // the emulator, which answered 502).
+    var enqueue = function (step) {
+      queue = queue.catch(function () {}).then(step);
+      return queue;
+    };
     var post = function (url, params) {
-      queue = queue.then(function () {
+      return enqueue(function () {
         return fetch(url, {method: 'POST', body: new URLSearchParams(params)})
           .then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error(t); }); note.textContent = ''; })
           .catch(function (e) { note.textContent = 'The camera refused: ' + e.message; throw e; });
-      });
-      return queue.catch(function () {});
+      }).catch(function () {});
     };
     var send = function (cmd) { post(base, {command: cmd, speed: speed.value}); };
 
@@ -66,35 +77,41 @@
     if (save) {
       save.addEventListener('submit', function (e) {
         e.preventDefault();
-        queue = queue.then(function () {
+        enqueue(function () {
           return fetch(base + '/preset', {method: 'POST', body: new URLSearchParams({op: 'save', id: save.dataset.id, name: save.elements.name.value})})
             .then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error(t); }); location.reload(); })
             .catch(function (e) { note.textContent = 'The camera refused: ' + e.message; });
         });
       });
     }
-    var stop = function () {
+    // stopMove, not stop: a var here is the whole file's, and one named
+    // stop replaced the player's stop() below, so switching streams on a
+    // camera with this card never tore the old player down (11-03).
+    var stopMove = function () {
       if (!moving) return;
       moving.classList.remove('held');
       moving = null;
       send('stop');
     };
-    ptz.querySelectorAll('.ptz-btn').forEach(function (b) {
+    ptz.querySelectorAll('.ptz-patrol').forEach(function (b) {
+      b.addEventListener('click', function () { post(base, {command: b.dataset.cmd, patrol: 0}); });
+    });
+    ptz.querySelectorAll('.ptz-btn, .ptz-hold').forEach(function (b) {
       b.addEventListener('pointerdown', function (e) {
         e.preventDefault();
-        if (moving) stop();
+        if (moving) stopMove();
         moving = b;
         b.classList.add('held');
         try { b.setPointerCapture(e.pointerId); } catch (x) {}
         send(b.dataset.cmd);
       });
-      b.addEventListener('pointerup', stop);
-      b.addEventListener('pointercancel', stop);
-      b.addEventListener('lostpointercapture', stop);
+      b.addEventListener('pointerup', stopMove);
+      b.addEventListener('pointercancel', stopMove);
+      b.addEventListener('lostpointercapture', stopMove);
     });
     ptz.querySelector('.ptz-pad').addEventListener('contextmenu', function (e) { e.preventDefault(); });
-    window.addEventListener('blur', stop);
-    document.addEventListener('visibilitychange', function () { if (document.hidden) stop(); });
+    window.addEventListener('blur', stopMove);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) stopMove(); });
   }
 
   var box = document.querySelector('.live-player');
@@ -194,6 +211,16 @@
     player = null;
   }
 
+  // The stream's rotate mark, in degrees anticlockwise: see reostreamTurn
+  // (snapshot.js). iPhone Safari can only put the video element itself
+  // full screen, where the CSS turn does not apply, so a turned stream
+  // there has no fullscreen button.
+  var turned = 0;
+  function turn(deg) {
+    turned = reostreamTurn(box, video, deg);
+    fullBtn.hidden = !!turned && !box.requestFullscreen && !box.webkitRequestFullscreen;
+  }
+
   function pick(opt) {
     current = opt;
     if (battery) noteEl.textContent = '';
@@ -201,6 +228,7 @@
     stats.textContent = [opt.dataset.codec, opt.dataset.fps + ' fps', opt.dataset.mb + ' Mb'].filter(Boolean).join(' · ');
     try { localStorage.setItem(key, opt.dataset.stream); } catch (e) {}
     stop();
+    turn(+opt.dataset.rotate || 0);
     if (!opt.dataset.url || opt.disabled || !window.mpegts || !mpegts.isSupported()) return;
     player = reostreamPlayer(opt.dataset.url, video);
     player.attachMediaElement(video);
@@ -223,7 +251,32 @@
   // A battery camera starts on sub: smaller, quicker to wake, and H.264.
   var first = battery ? (byName(saved) || byName('sub') || byName('main'))
     : (byName(saved) || byName('main') || byName('extern') || byName('sub'));
-  if (first) pick(first);
+  // A sleeping battery camera (data-wake="click") is not played on open:
+  // playing wakes it, and a look at the page cost battery every time
+  // (11-04). It shows its last picture, drawn from the keyframe reostream
+  // kept, and wakes on the play button or a stream picked. stillBox, not
+  // still: still is the frozen-picture counter above, and one var name in
+  // this file is one variable.
+  var stillBox = box.querySelector('.live-still');
+  if (box.dataset.wake === 'click' && stillBox) {
+    if (window.reostreamSnapshots && stillBox.dataset.src) reostreamSnapshots([stillBox]);
+    // The line under the player says what play does until it is pressed,
+    // then what the camera is doing (camera.html, data-awake).
+    var wakeHint = document.querySelector('.live-battery');
+    var woken = function () {
+      stillBox.hidden = true;
+      if (wakeHint && wakeHint.dataset.awake) wakeHint.textContent = wakeHint.dataset.awake;
+    };
+    var wake = function (opt) {
+      woken();
+      if (opt) pick(opt);
+    };
+    stillBox.querySelector('.live-wake').addEventListener('click', function () { wake(first); });
+    opts.forEach(function (o) {
+      o.addEventListener('click', function () { if (!o.disabled) woken(); });
+    });
+    if (!first && opts.length) { empty.textContent = 'No stream this browser can play.'; empty.hidden = false; }
+  } else if (first) pick(first);
   else if (opts.length) { empty.textContent = 'No stream this browser can play.'; empty.hidden = false; }
 
   // Fullscreen: the player box, so the LIVE tag stays; iPhone Safari only
@@ -231,15 +284,21 @@
   fullBtn.addEventListener('click', function () {
     if (box.requestFullscreen) box.requestFullscreen().catch(function () {});
     else if (box.webkitRequestFullscreen) box.webkitRequestFullscreen();
-    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+    else if (video.webkitEnterFullscreen && !turned) video.webkitEnterFullscreen();
   });
 
   // Snapshot: the frame on screen, saved as a PNG. Nothing goes to the camera.
   snapBtn.addEventListener('click', function () {
     if (!video.videoWidth) return;
+    // Saved the way it is shown: turned like the player when the stream
+    // is marked to be.
     var c = document.createElement('canvas');
-    c.width = video.videoWidth; c.height = video.videoHeight;
-    c.getContext('2d').drawImage(video, 0, 0);
+    var w = video.videoWidth, h = video.videoHeight, quarter = turned === 90 || turned === 270;
+    c.width = quarter ? h : w; c.height = quarter ? w : h;
+    var g = c.getContext('2d');
+    g.translate(c.width / 2, c.height / 2);
+    g.rotate(-turned * Math.PI / 180);
+    g.drawImage(video, -w / 2, -h / 2);
     var a = document.createElement('a');
     var d = new Date(), pad = function (n) { return (n < 10 ? '0' : '') + n; };
     a.download = box.dataset.camera + '-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
@@ -272,7 +331,7 @@
       var to = on ? (flood.dataset.was || 'off') : 'on';
       if (!askFirst(on ? 'Turn the floodlight ' + (to === 'off' ? 'off' : 'back to ' + to) + '?' : 'Turn the floodlight on?')) return;
       flood.disabled = true;
-      fetch('/cameras/' + encodeURIComponent(flood.dataset.camera) + '/floodlight', {method: 'POST', body: new URLSearchParams({option: to}), credentials: 'same-origin'})
+      fetch(pageBase + '/cameras/' + encodeURIComponent(flood.dataset.camera) + '/floodlight', {method: 'POST', body: new URLSearchParams({option: to}), credentials: 'same-origin'})
         .then(function (r) { return r.text().then(function (html) { return {ok: r.ok, html: html}; }); })
         .then(function (res) {
           var f = new DOMParser().parseFromString(res.html, 'text/html').querySelector('.flash');
@@ -281,6 +340,20 @@
         })
         .catch(function (e) { alertNote('Floodlight: ' + e.message); })
         .then(function () { flood.disabled = false; });
+    });
+  }
+  // Siren: one press sounds it once, for about 3 seconds; it stops by
+  // itself.
+  var siren = document.getElementById('live-siren');
+  if (siren) {
+    siren.addEventListener('click', function () {
+      if (!askFirst('Sound the siren on the camera? It is loud.')) return;
+      siren.disabled = true;
+      fetch(pageBase + '/cameras/' + encodeURIComponent(siren.dataset.camera) + '/siren/sound', {method: 'POST', credentials: 'same-origin'})
+        .then(function (r) { return r.json(); })
+        .then(function (res) { alertNote(res.ok ? 'Siren sounded.' : 'Siren: ' + res.detail); })
+        .catch(function (e) { alertNote('Siren: ' + e.message); })
+        .then(function () { siren.disabled = false; });
     });
   }
   function alertNote(t) {

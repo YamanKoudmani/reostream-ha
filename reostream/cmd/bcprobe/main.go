@@ -45,7 +45,7 @@ func main() {
 			os.Exit(1)
 		}
 		for _, info := range found {
-			fmt.Fprintf(os.Stderr, "bcprobe: %s uid %s asleep=%v battery=%d\n", info.Addr, info.UID, info.Asleep, info.Battery)
+			fmt.Fprintf(os.Stderr, "bcprobe: %s uid %s asleep=%v battery=%d rtt=%v\n", info.Addr, info.UID, info.Asleep, info.Battery, info.RTT.Round(time.Millisecond))
 		}
 		return
 	}
@@ -68,7 +68,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "bcprobe: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "bcprobe: logged in, nonce %s\n", conn.Nonce())
+	fmt.Fprintf(os.Stderr, "bcprobe: logged in, nonce %s, cipher %v\n", conn.Nonce(), conn.Cipher())
 
 	// Always close cleanly: closing is what releases the camera's session.
 	sigs := make(chan os.Signal, 1)

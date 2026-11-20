@@ -2,7 +2,7 @@
 {{if .Err}}
 <p class="outcome-refused">{{.Err}}</p>
 {{else}}
-<p class="hint">Scanned {{.Scanned}} addresses on {{.Range}}, including battery cameras.{{if .Configured}} {{.Configured}} answered but are already added, so they were left alone.{{end}}</p>
+<p class="hint">Scanned {{.Scanned}} addresses on {{.Range}}, including battery cameras.{{if .Configured}} {{.Configured}} answered but are already added, so they were left alone.{{end}}{{if .NotReolink}} {{.NotReolink}} other {{if eq .NotReolink 1}}device has{{else}}devices have{{end}} the port open but {{if eq .NotReolink 1}}is not a Reolink{{else}}are not Reolinks{{end}}, so {{if eq .NotReolink 1}}it was{{else}}they were{{end}} left out.{{end}}</p>
 {{if not .Found}}
 <p class="hint">Nothing else answered. A camera has to be powered on and on one of these
 networks to be found; if you know its address, add it by address below.</p>
@@ -17,6 +17,8 @@ networks to be found; if you know its address, add it by address below.</p>
 {{range .Found}}
 {{template "found-camera-card" .}}
 {{end}}
+<input type="hidden" name="services" value="0">
+<label class="check"><input type="checkbox" name="services" value="1" checked> Turn on RTSP, ONVIF and the web page on these cameras if they are off (needed for a second lens and some settings)</label>
 <button type="submit" id="add-found-button">Add the selected cameras</button>
 </form>
 {{end}}
@@ -103,7 +105,7 @@ networks to be found; if you know its address, add it by address below.</p>
      own, and this card is replaced with what comes back. */}}
 <p class="hint">reostream found a camera here but could not read it{{if .Report.Err}} ({{.Report.Err}}){{end}}.
 Enter this camera's login:</p>
-<div class="cam-auth" style="display:grid;grid-template-columns:8rem 1fr auto;gap:8px;max-width:440px">
+<div class="cam-auth" style="display:grid;grid-template-columns:minmax(0,8rem) minmax(0,1fr) auto;gap:8px;max-width:440px">
 <input type="text" class="cam-user" value="admin" aria-label="username for this camera" autocomplete="off">
 <input type="password" class="cam-pass" placeholder="password for this camera" autocomplete="off">
 <button type="button" class="cam-connect quiet">Connect</button>
@@ -137,8 +139,12 @@ Enter this camera's login:</p>
 {{else}}
 <td><input type="checkbox" name="streams.{{$addr}}" value="{{.Name}}" checked></td>
 <td>{{.Name}}</td>
+{{if .Codec}}
 <td>{{.Codec}}{{if or (eq .Codec "h265") (eq .Codec "hevc")}} <span class="hint">(not shown in a browser; still recorded)</span>{{end}}</td>
 <td>{{.Width}}x{{.Height}}</td>
+{{else}}
+<td colspan="2" class="hint">{{.Note}}</td>
+{{end}}
 {{end}}
 </tr>
 {{end}}
@@ -147,7 +153,9 @@ Enter this camera's login:</p>
 {{end}}
 {{if gt .Report.Channels 1}}
 <p class="hint">This is a {{.Report.Channels}}-lens camera. reostream serves the second lens too, as the
-<code>zoom</code> stream, when the camera answers for it (listed above).</p>
+<code>zoom</code> and <code>zoom_sub</code> streams (listed above). Untick <code>zoom</code> if another app
+needs this camera's main stream: the camera serves its main streams to two viewers at most, and
+<code>main</code> and <code>zoom</code> are one each.</p>
 {{end}}
 {{if .Report.ServicesEnabled}}
 <p class="outcome-accepted">Turned on RTSP, ONVIF and the web page on this camera, so your recorder (and any second lens) can reach it.</p>

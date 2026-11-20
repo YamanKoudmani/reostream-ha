@@ -2,6 +2,7 @@
 {{template "appsettings-open" "nvr"}}
 {{if .Error}}<p class="outcome-refused">Could not read the config: {{.Error}}</p>{{end}}
 {{$u := .URLs}}{{$p := .}}
+{{if .URLs.Open}}<p class="outcome-refused" id="open-streams">These streams have no login, so anyone on your network can watch them{{if .URLs.RTSP}}, and talk through a camera's speaker over RTSP{{end}}. Set a <code>username</code> and <code>password</code> under <code>[rtsp]</code> on the <a href="{{base}}/config">config page</a>; they then guard the RTSP and HTTP streams both.</p>{{end}}
 <div class="seg nvr-tabs" role="tablist">
 <button type="button" role="tab" data-tab="frigate">Frigate</button>
 <button type="button" role="tab" data-tab="go2rtc">go2rtc</button>
@@ -19,7 +20,7 @@
 <section>
 <div class="sec-head"><h2>Update my Frigate config</h2></div>
 <p class="hint">Paste your config. Cameras with the same name get reostream's inputs; the rest is kept.</p>
-<form method="post" action="/settings/nvr" data-nav>
+<form method="post" action="{{base}}/settings/nvr" data-nav>
 <textarea name="frigate" class="snippet-in" rows="10" spellcheck="false" placeholder="mqtt:&#10;  host: ...&#10;cameras:&#10;  ...">{{.Pasted}}</textarea>
 <button type="submit">Update</button>
 </form>
@@ -49,6 +50,7 @@
 <div class="sec-head"><h2>Blue Iris</h2></div>
 {{if $u.RTSPPort}}
 <p class="hint">Add camera, Make: Generic/ONVIF, then for each camera:</p>
+{{if $u.LoginUser}}<p class="hint">User <span class="mono">{{$u.LoginUser}}</span>, password <span class="mono">{{$u.LoginPassword}}</span> (the <code>[rtsp]</code> login).</p>{{end}}
 <table class="nvr-table">
 <tr><th>Camera</th><th>Address</th><th>Main stream</th><th>Sub stream</th></tr>
 {{range $u.Cameras}}{{$c := .}}{{$r := index $u.StreamRTSP $c}}
@@ -112,4 +114,4 @@
 </script>
 {{end}}
 
-{{define "nvr-rtsp-off"}}<p class="hint">RTSP is off. Turn it on with <code>[rtsp]</code> in the <a href="/config">config file</a>.</p>{{end}}
+{{define "nvr-rtsp-off"}}<p class="hint">RTSP is off. Turn it on with <code>[rtsp]</code> in the <a href="{{base}}/config">config file</a>.</p>{{end}}

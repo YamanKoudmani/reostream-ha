@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/VoltTech21/reostream/internal/baichuan"
+	"github.com/VoltTech21/reostream/internal/bcudp"
 	"github.com/VoltTech21/reostream/internal/cgi"
 	"github.com/VoltTech21/reostream/internal/config"
 	"github.com/VoltTech21/reostream/internal/stream"
@@ -24,7 +25,11 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request) {
 	if probe == nil {
 		probe = s.probeGuarded
 	}
-	rep := probe(r.Context(), r.FormValue("address"), r.FormValue("username"), r.FormValue("password"))
+	ctx := r.Context()
+	if !serviceSwitchAsked(r) {
+		ctx = withoutServiceSwitch(ctx)
+	}
+	rep := probe(ctx, r.FormValue("address"), r.FormValue("username"), r.FormValue("password"))
 
 	// The setup page asks for JSON and draws the stream checkboxes itself.
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -37,6 +42,7 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	t.Funcs(requestFuncs(r))
 	if _, err := t.ParseFS(templateFS, "templates/probe.html"); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -45,6 +51,39 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request) {
 	if err := t.ExecuteTemplate(w, "probe", rep); err != nil {
 		log.Printf("reostream: control: render probe: %v", err)
 	}
+}
+
+// The add-camera form's "Turn on RTSP, ONVIF and the web page" box. A
+// tester objected to the probe changing camera settings unasked, so it can
+// be left unticked; it is ticked by default because a second lens and some
+// settings need those services. The form sends services=0 from a hidden
+// field and services=1 from the box, so an unticked box is told apart from
+// a caller that never heard of it (which keeps the old behavior: on).
+type noServiceSwitchKey struct{}
+
+func serviceSwitchAsked(r *http.Request) bool {
+	_ = r.ParseForm()
+	v := r.Form["services"]
+	if len(v) == 0 {
+		return true
+	}
+	for _, x := range v {
+		if x == "1" {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutServiceSwitch marks a probe that must leave the camera's services
+// as they are.
+func withoutServiceSwitch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noServiceSwitchKey{}, true)
+}
+
+func serviceSwitchAllowed(ctx context.Context) bool {
+	off, _ := ctx.Value(noServiceSwitchKey{}).(bool)
+	return !off
 }
 
 // StreamReport is one stream this page asked a camera about, and what
@@ -76,6 +115,10 @@ type StreamReport struct {
 	Absent       bool
 	Undetermined bool
 	Reason       string
+	// Note says what a stream is when its picture was not read: the zoom
+	// lens's streams are offered from the login reply alone (see
+	// baichuan.DeviceInfo.SecondLens), and Codec is then empty.
+	Note string
 }
 
 // CameraReport is what a camera answered when asked what it is. Err is a
@@ -101,6 +144,10 @@ type CameraReport struct {
 	// DeviceName is the camera's own name (what the Reolink app shows), so
 	// reostream can take it rather than inventing one.
 	DeviceName string
+	// NotReolink is set when whatever answered on the port replied in
+	// something other than Reolink's protocol: a Google speaker or a
+	// dashcam can have port 9000 open too.
+	NotReolink bool
 }
 
 // RecorderCam is one camera on an NVR or Home Hub channel.
@@ -343,7 +390,11 @@ func probeCamera(ctx context.Context, addr, user, pass string) CameraReport {
 	opts := baichuan.Options{Username: user, Password: pass}
 	conn, err := baichuan.Dial(ctx, addr, opts)
 	if err != nil {
-		return CameraReport{Err: describeDialError(err)}
+		msg := describeDialError(err)
+		if strings.Contains(err.Error(), "connection refused") {
+			msg += batteryHint(ctx, addr)
+		}
+		return CameraReport{Err: msg, NotReolink: errors.Is(err, baichuan.ErrBadMagic) || errors.Is(err, baichuan.ErrShortHeader)}
 	}
 	defer conn.Close()
 
@@ -378,16 +429,19 @@ func probeCamera(ctx context.Context, addr, user, pass string) CameraReport {
 	}
 
 	// Turn on the services a non-technical user would otherwise have to find
-	// in a desktop app: RTSP so a recorder can pull the camera (and the only
-	// way to reach a second/zoom lens), ONVIF for PTZ, and the web page.
+	// in a desktop app: RTSP so a recorder can pull the camera (and the
+	// fallback for a second/zoom lens), ONVIF for PTZ, and the web page.
 	// Harmless when already on, and reported so the user knows it happened.
-	svcCtx, svcCancel := context.WithTimeout(ctx, 3*time.Second)
-	if changed, err := conn.EnableServices(svcCtx, baichuan.UsefulServices); err != nil {
-		log.Printf("control: probe %s: enable services: %v", addr, err)
-	} else if changed {
-		rep.ServicesEnabled = true
+	// Skipped when the add-camera form's box was unticked.
+	if serviceSwitchAllowed(ctx) {
+		svcCtx, svcCancel := context.WithTimeout(ctx, 3*time.Second)
+		if changed, err := conn.EnableServices(svcCtx, baichuan.UsefulServices); err != nil {
+			log.Printf("control: probe %s: enable services: %v", addr, err)
+		} else if changed {
+			rep.ServicesEnabled = true
+		}
+		svcCancel()
 	}
-	svcCancel()
 
 	anyPresent := false
 	for _, name := range []string{"main", "sub", "extern"} {
@@ -406,14 +460,23 @@ func probeCamera(ctx context.Context, addr, user, pass string) CameraReport {
 		}
 		rep.Streams = append(rep.Streams, sr)
 	}
-	// A second lens (the TrackMix zoom), over Baichuan or else the camera's
-	// own RTSP. Only reported when the camera answers for it.
-	if opts.Channel == 0 && opts.UID == "" {
+	// A second lens (the TrackMix zoom): zoom and zoom_sub are offered,
+	// ticked, whenever the login reply says the camera has one. They used
+	// to be offered only when a zoom picture could be read here within 8 s,
+	// and a TrackMix whose main stream slots were busy, or whose zoom
+	// sends nothing over Baichuan with its RTSP still off, was added
+	// without them; the only way to get them then was editing the config
+	// (YseanY, TrackMix, 11-02). The picture is still read when it can be,
+	// to show its size.
+	if opts.Channel == 0 && opts.UID == "" && secondLens(conn) {
+		zoom := StreamReport{Name: "zoom", Note: "zoom lens, full size (takes one of the camera's two main stream slots)"}
 		zctx, zcancel := context.WithTimeout(ctx, 8*time.Second)
 		if codec, w, h, err := stream.ZoomInfo(zctx, addr, opts.Username, opts.Password); err == nil {
-			rep.Streams = append(rep.Streams, StreamReport{Name: "zoom", Codec: codec, Width: w, Height: h})
+			zoom.Codec, zoom.Width, zoom.Height = codec, w, h
 		}
 		zcancel()
+		rep.Streams = append(rep.Streams, zoom,
+			StreamReport{Name: "zoom_sub", Note: "zoom lens, small (896x512 on a TrackMix; for detection)"})
 	}
 
 	if !anyPresent {
@@ -478,6 +541,19 @@ func modelName(conn *baichuan.Conn, sup baichuan.Support) string {
 	}
 }
 
+// batteryHint says when a refused address is a battery camera, which keeps
+// port 9000 closed and answers only over UDP (tds04, Argus Pro, 10-30).
+// The scan finds those and adds them with their UID; this form cannot.
+func batteryHint(ctx context.Context, addr string) string {
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	info, err := bcudp.Search(sctx, addr)
+	if err != nil || info.UID == "" {
+		return ""
+	}
+	return fmt.Sprintf(": it is a battery camera (UID %s), which keeps that port closed. Add it with its UID in the battery camera section below", info.UID)
+}
+
 // describeDialError turns a connection failure into something a first time
 // user can act on. The 401 case is the one that matters most: it is the
 // single most likely thing to be wrong on a first attempt, and its raw
@@ -490,7 +566,14 @@ func describeDialError(err error) string {
 		// "automatically add devices in LAN" switch) replaces that
 		// camera's password with a random one it keeps to itself, so a
 		// login that worked yesterday can fail with nothing typed wrong.
-		return "authentication failed (401): check the username and password. If this camera was ever added to a Reolink NVR or Home Hub, it may have set its own password: add the camera through the NVR instead (its address and channel), or set a new password for it in the NVR"
+		msg := "wrong username or password"
+		if s := err.Error(); strings.Contains(s, "tries left") {
+			// An NVR says how many tries are left before it locks logins.
+			msg += " (" + strings.TrimSuffix(s[strings.LastIndex(s, ", ")+2:], ")") + ")"
+		}
+		return msg + ": check them. If this camera was ever added to a Reolink NVR or Home Hub, it may have set its own password: add the camera through the NVR instead (its address and channel), or set a new password for it in the NVR"
+	case errors.Is(err, baichuan.ErrLoginRefused):
+		return "the camera refused the login without saying why. Some cameras do that for a minute or two after many logins in a row; wait a moment and try again"
 	case strings.Contains(err.Error(), "connection refused"):
 		return "nothing is listening on port 9000 at that address"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -525,6 +608,9 @@ func writeProbeJSON(w http.ResponseWriter, rep CameraReport) {
 			continue
 		}
 		detail := fmt.Sprintf("%dx%d %s", st.Width, st.Height, st.Codec)
+		if st.Codec == "" {
+			detail = st.Note
+		}
 		if strings.EqualFold(st.Codec, "hevc") || strings.EqualFold(st.Codec, "h265") {
 			detail += " · browsers cannot play this one"
 		}

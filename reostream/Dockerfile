@@ -30,7 +30,9 @@ RUN set -eux; \
     CGO_ENABLED=0 GOOS="${target_os}" GOARCH="${target_arch}" GOARM="${target_arm}" \
       go build -trimpath \
       -ldflags="-s -w -X github.com/VoltTech21/reostream/internal/control.version=${VERSION}" \
-      -o /out/reostream ./cmd/reostream
+      -o /out/reostream ./cmd/reostream \
+ && CGO_ENABLED=0 GOOS="${target_os}" GOARCH="${target_arch}" GOARM="${target_arm}" \
+      go build -trimpath -ldflags="-s -w" -o /out/bcpcap ./cmd/bcpcap
 
 # Fix the service scripts' permissions while the build stage is still
 # running natively. The arm64 and amd64 images then get identical files
@@ -47,6 +49,9 @@ ARG VERSION=dev
 ARG HA_ARCH=amd64
 
 COPY --from=build /out/reostream /usr/local/bin/reostream
+# Decodes a capture of the Reolink app for a bug report, on the reporter's
+# own machine, so their password never leaves it.
+COPY --from=build /out/bcpcap /usr/local/bin/bcpcap
 COPY --from=build /out/rootfs /
 
 # Give the daemon time to send its stream-stop messages to every camera.
